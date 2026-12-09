@@ -1,0 +1,266 @@
+"""Quarto automatico: o ESP32 avisa MOVIMENTO -> o PC fala -> toca a playlist.
+
+Antes de rodar:
+  1) pip install pyserial pyttsx3 requests edge-tts pygame
+  2) Feche o Monitor Serial da Arduino IDE (ele ocupa a porta)
+  3) Copie config.example.json para config.json e preencha com seus dados
+     (config.json tem segredos: nao mande para ninguem nem suba no GitHub)
+  4) Ajuste PORTA abaixo, se o ESP32 estiver em outra porta COM
+"""
+
+import asyncio
+import json
+import os
+import random
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
+
+import edge_tts
+import pygame
+import pyttsx3
+import requests
+import serial
+
+PORTA = "COM6"
+BAUD = 115200
+
+# Voz estilo JARVIS: ingles britanico, calma e um pouco grave.
+# Para falar em portugues, troque para:
+#   VOZ = "pt-BR-AntonioNeural"  e traduza as frases de SAUDACOES e MOTIVACOES.
+VOZ = "en-GB-RyanNeural"
+VOZ_VELOCIDADE = "-5%"   # negativo = mais devagar
+VOZ_TOM = "-3Hz"         # negativo = mais grave
+# Saudacao conforme a hora do PC: (hora inicial, hora final, frase)
+SAUDACOES = [
+    (5, 12, "Good morning, Mr. Gabryel."),
+    (12, 18, "Good afternoon, Mr. Gabryel."),
+    (18, 24, "Good evening, Mr. Gabryel."),
+    (0, 5, "Working late, Mr. Gabryel."),
+]
+
+# Uma delas e sorteada a cada entrada. Pode adicionar ou trocar as suas.
+MOTIVACOES = [
+    "Every great builder started exactly where you are.",
+    "Today is another step toward our dream. Let's get to work.",
+    "Small progress every day becomes something extraordinary.",
+    "The dream will not build itself, but you will. Let's begin.",
+    "Discipline now, freedom later. Let's make it count.",
+    "Your future self is counting on what you do today.",
+    "Great things are built one project at a time. Shall we?",
+    "Focus, build, repeat. The dream is getting closer.",
+]
+
+_ultima_motivacao = None
+
+# So conta como "entrou no quarto" se ficou esse tempo sem nenhum movimento.
+# Para testar, use 20. Para o dia a dia, 600 (10 minutos) ou mais.
+AUSENTE_S = 600
+
+CONFIG_FILE = Path(__file__).with_name("config.json")
+TOKEN_URL = "https://accounts.spotify.com/api/token"
+API = "https://api.spotify.com/v1"
+
+_token = {"valor": None, "expira": 0.0}
+
+
+# ---------------------------- configuracao ----------------------------
+def carregar_config():
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        print("config.json nao encontrado: so vou falar, sem tocar o Spotify.")
+    except json.JSONDecodeError as erro:
+        print(f"config.json esta com erro de formato: {erro}")
+    return None
+
+
+def salvar_config(cfg):
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+
+
+# ------------------------------- voz --------------------------------
+async def _gerar_audio(texto, caminho):
+    comunicar = edge_tts.Communicate(texto, VOZ, rate=VOZ_VELOCIDADE, pitch=VOZ_TOM)
+    await comunicar.save(caminho)
+
+
+def falar_online(texto):
+    """Voz neural (precisa de internet): gera um mp3 e toca."""
+    arquivo = os.path.join(tempfile.gettempdir(), "jarvis_fala.mp3")
+    asyncio.run(_gerar_audio(texto, arquivo))
+    pygame.mixer.init()
+    try:
+        pygame.mixer.music.load(arquivo)
+        pygame.mixer.music.play()
+        while pygame.mixer.music.get_busy():  # so continua quando a frase termina
+            time.sleep(0.1)
+    finally:
+        pygame.mixer.quit()
+        try:
+            os.remove(arquivo)
+        except OSError:
+            pass
+
+
+def falar_offline(texto):
+    """Reserva: voz do Windows, para quando nao ha internet."""
+    motor = pyttsx3.init()
+    if VOZ.lower().startswith("pt"):
+        for voz in motor.getProperty("voices"):
+            info = f"{voz.name} {voz.id}".lower()
+            if any(p in info for p in ("portug", "brazil", "pt-br", "pt_br")):
+                motor.setProperty("voice", voz.id)
+                break
+    motor.setProperty("rate", 165)
+    motor.say(texto)
+    motor.runAndWait()
+    motor.stop()
+
+
+def falar(texto):
+    try:
+        falar_online(texto)
+    except Exception as erro:
+        print(f"Voz online falhou ({erro}). Usando a voz do Windows.")
+        try:
+            falar_offline(texto)
+        except Exception as erro2:
+            print(f"Erro na voz: {erro2}")
+
+
+# ------------------------------ spotify -----------------------------
+def pegar_token(cfg):
+    if _token["valor"] and time.time() < _token["expira"] - 60:
+        return _token["valor"]
+
+    resp = requests.post(
+        TOKEN_URL,
+        auth=(cfg["client_id"], cfg["client_secret"]),
+        data={"grant_type": "refresh_token", "refresh_token": cfg["refresh_token"]},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    dados = resp.json()
+    _token["valor"] = dados["access_token"]
+    _token["expira"] = time.time() + dados.get("expires_in", 3600)
+
+    # O Spotify as vezes manda um refresh token novo: guarda se vier.
+    if dados.get("refresh_token") and dados["refresh_token"] != cfg["refresh_token"]:
+        cfg["refresh_token"] = dados["refresh_token"]
+        salvar_config(cfg)
+    return _token["valor"]
+
+
+def achar_dispositivo(cfg, headers):
+    resp = requests.get(f"{API}/me/player/devices", headers=headers, timeout=10)
+    resp.raise_for_status()
+    dispositivos = resp.json().get("devices", [])
+    nome = cfg.get("device_name", "").lower()
+    for d in dispositivos:
+        if d["name"].lower() == nome:
+            return d["id"]
+    nomes = [d["name"] for d in dispositivos] or ["nenhum"]
+    print(f"Dispositivo '{cfg.get('device_name')}' nao encontrado. Vejo: {nomes}")
+    print("Abra o Spotify no PC e toque algo por alguns segundos.")
+    return None
+
+
+def tocar_playlist(cfg):
+    try:
+        headers = {"Authorization": f"Bearer {pegar_token(cfg)}"}
+        device_id = achar_dispositivo(cfg, headers)
+        if device_id is None:
+            return
+
+        url = f"{API}/me/player/play"
+        corpo = {"context_uri": f"spotify:playlist:{cfg['playlist_id']}"}
+        params = {"device_id": device_id}
+        resp = requests.put(url, params=params, headers=headers, json=corpo, timeout=10)
+
+        if resp.status_code not in (200, 202, 204):
+            # Dispositivo parado: ativa ele primeiro e tenta de novo.
+            requests.put(
+                f"{API}/me/player",
+                headers=headers,
+                json={"device_ids": [device_id], "play": False},
+                timeout=10,
+            )
+            time.sleep(1.5)
+            resp = requests.put(url, params=params, headers=headers, json=corpo, timeout=10)
+
+        if resp.status_code in (200, 202, 204):
+            print("Playlist tocando.")
+        else:
+            print(f"Spotify recusou ({resp.status_code}): {resp.text}")
+    except requests.RequestException as erro:
+        print(f"Erro de rede com o Spotify: {erro}")
+    except KeyError as erro:
+        print(f"Falta o campo {erro} no config.json")
+
+
+# ------------------------------ principal ---------------------------
+def montar_frase():
+    """Saudacao da hora + uma frase motivacional (sem repetir a anterior)."""
+    global _ultima_motivacao
+    hora = datetime.now().hour
+    saudacao = next(f for ini, fim, f in SAUDACOES if ini <= hora < fim)
+    opcoes = [m for m in MOTIVACOES if m != _ultima_motivacao] or MOTIVACOES
+    _ultima_motivacao = random.choice(opcoes)
+    return f"{saudacao} {_ultima_motivacao}"
+
+
+def ao_entrar(cfg):
+    print("Voce entrou no quarto!")
+    frase = montar_frase()
+    print(f"Frase: {frase}")
+    falar(frase)
+    if cfg:
+        tocar_playlist(cfg)
+
+
+def main():
+    cfg = carregar_config()
+
+    try:
+        ser = serial.Serial(PORTA, BAUD, timeout=1)
+    except serial.SerialException as erro:
+        print(f"Nao consegui abrir {PORTA}: {erro}")
+        print("Feche o Monitor Serial da Arduino IDE e confira a porta COM.")
+        return
+
+    ultimo_movimento = None
+    print(f"Lendo {PORTA}... (Ctrl+C para parar)")
+    try:
+        while True:
+            linha = ser.readline().decode("utf-8", errors="ignore").strip()
+            if not linha:
+                continue
+
+            print(f"ESP32: {linha}")
+            if linha != "MOVIMENTO":
+                continue
+
+            agora = time.time()
+            entrou = ultimo_movimento is None or agora - ultimo_movimento >= AUSENTE_S
+            ultimo_movimento = agora
+
+            if entrou:
+                ao_entrar(cfg)
+                ser.reset_input_buffer()  # descarta avisos acumulados durante a fala
+                ultimo_movimento = time.time()
+            else:
+                print("(voce ja estava no quarto, ignorando)")
+    except KeyboardInterrupt:
+        print("\nParando.")
+    finally:
+        ser.close()
+
+
+if __name__ == "__main__":
+    main()
